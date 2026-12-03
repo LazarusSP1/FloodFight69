@@ -76,13 +76,44 @@ def weather():
 GW_KEY = os.environ.get("GOOGLE_WEATHER_API_KEY", "").strip()
 GW_URL = "https://weather.googleapis.com/v1/"
 GW_ERR = {}  # place -> why Google failed this run (goes into feed.json as google_err)
+# Google bills per call: each parsed answer is kept in a small file for GW_TTL_MIN minutes, so a point is asked
+# at most once an hour however often the refresh runs (e.g. two runs a few minutes apart when the chain hands over).
+GW_TTL_MIN = float(os.environ.get("GW_TTL_MIN") or 60)
+GW_CACHE_FILE = os.environ.get("GOOGLE_CACHE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "google_cache.json")
+GW_CALLS = 0  # requests actually sent to Google this run
+try:
+    _gw_cache = json.load(open(GW_CACHE_FILE, encoding="utf-8"))
+except Exception:
+    _gw_cache = {}
+
+def _gw_cached(name, fn, *args):
+    """fn(*args) through the cache. 5 minutes of slack so an hourly cycle that comes round a little early
+    still refreshes, while anything sooner reuses the last answer."""
+    key = name + ":" + ",".join(str(a) for a in args)
+    hit = _gw_cache.get(key)
+    now = time.time()
+    if hit and now - hit["t"] < (GW_TTL_MIN - 5) * 60:
+        return hit["v"]
+    v = fn(*args)
+    _gw_cache[key] = {"t": now, "v": v}
+    return v
+
+def gw_cache_save():
+    if not GW_KEY:
+        return
+    now = time.time()
+    keep = {k: v for k, v in _gw_cache.items() if now - v["t"] < 24 * 3600}  # points no longer asked for drop out
+    with open(GW_CACHE_FILE, "w", encoding="utf-8") as fh:
+        json.dump(keep, fh, ensure_ascii=False, separators=(",", ":"))
 
 def _gw(path, lat, lon, **q):
     """GET one Google Weather endpoint, following nextPageToken. The key travels in a header, never in the URL,
     so it cannot leak into logs or error messages."""
     q.update({"location.latitude": lat, "location.longitude": lon, "languageCode": "th"})
+    global GW_CALLS
     pages, token = [], None
     while len(pages) < 5:
+        GW_CALLS += 1
         url = GW_URL + path + "?" + urllib.parse.urlencode(dict(q, **({"pageToken": token} if token else {})))
         req = urllib.request.Request(url, headers={"X-Goog-Api-Key": GW_KEY, "User-Agent": UA["User-Agent"]})
         try:
@@ -126,7 +157,7 @@ def _wmo(cond):
 def google_weather(lat, lon):
     """Current conditions, 48 h hourly and 7-day forecast in the same shape as weather()."""
     local = lambda iso: dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(TZ)
-    cur = _gw("currentConditions:lookup", lat, lon)[0]
+    cur = _gw_cached("current", lambda a, b: _gw("currentConditions:lookup", a, b)[0], lat, lon)
     hourly = google_hours(lat, lon, 48)
     return {"current": {"time": local(cur["currentTime"]).strftime("%Y-%m-%dT%H:%M"),
                         "temp": _q(cur, "temperature", "degrees"), "rh": cur.get("relativeHumidity"),
@@ -136,6 +167,9 @@ def google_weather(lat, lon):
             "hourly": hourly, "daily": google_days(lat, lon)}
 
 def google_hours(lat, lon, n):
+    return _gw_cached("hours", _google_hours, lat, lon, n)
+
+def _google_hours(lat, lon, n):
     """Next n hours: rain (mm), chance of rain and of thunderstorms (%), gusts (km/h)."""
     local = lambda iso: dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(TZ)
     out = []
@@ -148,6 +182,9 @@ def google_hours(lat, lon, n):
     return out
 
 def google_alerts(lat, lon):
+    return _gw_cached("alerts", _google_alerts, lat, lon)
+
+def _google_alerts(lat, lon):
     """Official alerts Google relays for a point (from national CAP feeds). Thailand is not covered yet:
     the 'not supported for this location' reply counts as no alerts, so they appear here once it is."""
     try:
@@ -165,6 +202,9 @@ def google_alerts(lat, lon):
     return out
 
 def google_days(lat, lon):
+    return _gw_cached("days", _google_days, lat, lon)
+
+def _google_days(lat, lon):
     """10-day forecast (the API's maximum, one page) in the shape of weather()["daily"]: rain is day + night,
     pp/ts the higher of the two halves."""
     daily = []
@@ -910,6 +950,9 @@ def main():
                 GW_ERR["alerts_" + place] = f"{type(e).__name__}: {e}"[:200]
     if GW_ERR:
         doc["google_err"] = GW_ERR
+    if GW_KEY:
+        doc["google_calls"] = GW_CALLS  # requests sent this run; 0 when every point was still in the hourly cache
+        gw_cache_save()
     if RADAR_DBG:
         doc["radar_dbg"] = RADAR_DBG
     tw = doc.get("thaiwater") or {}
@@ -929,7 +972,7 @@ def main():
                     f"news={len(doc[k]['news'])} events={len((doc[k].get('events') or {}).get('items', []))}")
     aq = doc.get("aq") or {}
     print(f"wrote {out}: {len(s.encode())} bytes; news " + ", ".join(f"{k}={len(v)}" for k, v in doc["news"].items()) +
-          f"; google={'off' if not GW_KEY else ','.join(k + ('=FAIL' if k in GW_ERR else '=ok') for k in ['bkk', *PROVS])}"
+          f"; google={'off' if not GW_KEY else ','.join(k + ('=FAIL' if k in GW_ERR else '=ok') for k in ['bkk', *PROVS]) + f' calls={GW_CALLS}'}"
           f"; dams_bkk={len(doc['dams'] or [])} upstream={len(doc['upstream'] or [])}"
           f"; aq=" + ",".join(f"{k}:{len((aq.get(k) or {}).get('stations') or [])}st{'+fc' if (aq.get(k) or {}).get('fc') else ''}" for k in AQ_AREAS) +
           f"; {'; '.join(pv(k) for k in PROVS)}"
